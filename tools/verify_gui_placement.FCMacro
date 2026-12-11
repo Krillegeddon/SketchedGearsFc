@@ -1,0 +1,98 @@
+"""Exercise preselection and in-panel picking using the real FreeCAD GUI."""
+
+from pathlib import Path
+import json
+import traceback
+import FreeCAD as App
+import FreeCADGui as Gui
+from PySide import QtCore, QtWidgets
+
+root = Path(__file__).resolve().parents[1]
+output = root / "test-output"
+
+
+def verify():
+    report = {"checks": []}
+    try:
+        Gui.activateWorkbench("SketchedGearsWorkbench")
+        from freecad.sketchedgears.commands import GearPanel, selected_gear
+        import freecad.sketchedgears.commands as commands_module
+        assert Path(commands_module.__file__).resolve().is_relative_to(root)
+        doc = App.openDocument(str(output / "point-placement.FCStd"))
+        source = doc.getObject("ReferenceSketch")
+        source.Visibility = True
+        Gui.activeDocument().activeView().setActiveObject("pdbody", doc.PlateBody)
+        local_point = source.getPoint(5,1)
+        vertex = next(f"Vertex{i+1}" for i,v in enumerate(source.Shape.Vertexes)
+                      if (source.Placement.inverse().multVec(v.Point)-local_point).Length < 1e-7)
+        Gui.Selection.clearSelection()
+        Gui.Selection.addSelection(doc.Assembly, f"PlateBody.ReferenceSketch.{vertex}")
+        count = len(doc.Objects)
+        panel = GearPanel()
+        Gui.Control.showDialog(panel)
+        assert panel.center.sketch is source and panel.center.geometry == 5
+        assert source.Label in panel.center_field.text()
+        panel.reject()
+        assert len(doc.Objects) == count
+        report["checks"].append("preselected visible sketch point fills Center point; Cancel changes nothing")
+
+        Gui.Selection.clearSelection()
+        panel = GearPanel()
+        Gui.Control.showDialog(panel)
+        assert panel.center is None
+        assert Gui.Control.isAllowedAlterSelection(Gui.activeDocument())
+        Gui.Selection.addSelection(doc.PlatePad, "Face1")
+        assert panel.center_error and panel.accept() is False
+        assert len(doc.Objects) == count
+        Gui.Selection.clearSelection()
+        Gui.Selection.addSelection(source, vertex)
+        assert panel.center is not None and not panel.center_error
+        bodies_before = [obj for obj in doc.Objects if obj.TypeId == "PartDesign::Body"]
+        placement_before = doc.PlateBody.Placement.toMatrix()
+        assert panel.accept() is True
+        assert not panel.observing
+        gear = selected_gear()
+        body = gear.getParentGeoFeatureGroup()
+        assert body is doc.PlateBody
+        assert [obj for obj in doc.Objects if obj.TypeId == "PartDesign::Body"] == bodies_before
+        assert body.Placement.toMatrix() == placement_before
+        assert gear.CenterSketch is source
+        assert gear.MasterGeometryCount == 16 and gear.PatternOccurrences == 16
+        pad = body.newObject("PartDesign::Pad", "PickedGearPad")
+        pad.Profile = gear
+        pad.Length = 7
+        doc.recompute()
+        assert pad.Shape.isValid() and len(pad.Shape.Solids) == 1
+        report["checks"].append("in-panel selection creates a sketch in active Body without adding or moving a Body; Pad joins existing solid")
+
+        source.setDatum("CenterX", App.Units.Quantity("-10 mm"))
+        source.setDatum("CenterY", App.Units.Quantity("6 mm"))
+        doc.recompute()
+        expected = doc.Assembly.Placement.multiply(doc.PlateBody.Placement).multiply(source.Placement)
+        actual = doc.Assembly.Placement.multiply(body.Placement).multiply(gear.Placement)
+        assert (expected.multVec(source.getPoint(5,1))-actual.Base).Length < 1e-7
+        assert (expected.Rotation.multVec(App.Vector(0,0,1))-actual.Rotation.multVec(App.Vector(0,0,1))).Length < 1e-7
+        report["checks"].append("created gear and Pad follow the moved point and share source-plane normal")
+        editing = GearPanel(gear)
+        assert source.Label in editing.center_field.text()
+        assert not editing.observing
+        doc.saveAs(str(output / "point-gui.FCStd"))
+
+        Gui.Selection.clearSelection()
+        Gui.Selection.addSelection(source, vertex)
+        panel = GearPanel()
+        Gui.Control.showDialog(panel)
+        QtWidgets.QApplication.processEvents()
+        Gui.getMainWindow().grab().save(str(output / "point-picker.png"))
+        panel.reject()
+        report["success"] = True
+    except Exception:
+        report["error"] = traceback.format_exc()
+    (output / "gui-placement.json").write_text(json.dumps(report,indent=2)+"\n")
+    print(json.dumps(report,indent=2),flush=True)
+    for name in list(App.listDocuments()):
+        App.closeDocument(name)
+    Gui.getMainWindow().close()
+
+
+QtCore.QTimer.singleShot(1500, verify)

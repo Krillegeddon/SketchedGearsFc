@@ -1,0 +1,95 @@
+"""Run in an isolated FreeCAD profile with this repository installed in Mod/."""
+
+from pathlib import Path
+import json
+import traceback
+import FreeCAD as App
+import FreeCADGui as Gui
+from PySide import QtCore, QtWidgets
+
+root = Path(__file__).resolve().parents[1]
+output = root / "test-output"
+output.mkdir(exist_ok=True)
+
+
+def verify():
+    report = {"checks": []}
+    try:
+        assert "SketchedGearsWorkbench" in Gui.listWorkbenches()
+        Gui.activateWorkbench("SketchedGearsWorkbench")
+        from freecad.sketchedgears.commands import GearPanel, selected_gear
+        import freecad.sketchedgears.commands as commands_module
+        assert Path(commands_module.__file__).resolve().is_relative_to(root)
+        report["checks"].append("automatic namespace discovery and workbench activation")
+        doc = App.newDocument("SketchedGearsDemo")
+        Gui.runCommand("SketchedGears_Create")
+        assert Gui.Control.activeDialog()
+        Gui.Control.closeDialog()
+        assert not doc.Objects
+        report["checks"].append("toolbar command opens task panel; cancel leaves no objects")
+        panel = GearPanel()
+        Gui.Control.showDialog(panel)
+        panel.fields["RootFillet"].setValue(100)
+        assert panel.accept() is False and not doc.Objects
+        panel.fields["RootFillet"].setValue(.15)
+        assert panel.accept() is True
+        gear = selected_gear()
+        assert gear is not None
+        assert gear.PatternOccurrences == 16
+        assert gear.GeometryCount == 16 * gear.MasterGeometryCount
+        assert len(gear.ExpressionEngine) == 2 * (gear.MasterGeometryCount+1)
+        body = gear.getParentGeoFeatureGroup()
+        doc.openTransaction("Pad demo")
+        pad = body.newObject("PartDesign::Pad", "Pad")
+        pad.Profile = gear
+        pad.Length = 5
+        assert doc.recompute()
+        gear.Visibility = False
+        pad.ViewObject.ShapeColor = (.32, .66, .76)
+        doc.commitTransaction()
+        report["checks"].append("task panel validates inputs and creates a Pad-ready native sketch")
+        Gui.Selection.clearSelection()
+        Gui.Selection.addSelection(gear)
+        Gui.runCommand("SketchedGears_Edit")
+        assert Gui.Control.activeDialog()
+        Gui.Control.closeDialog()
+        report["checks"].append("Edit command recognizes a selected gear sketch")
+        before = pad.Shape.Volume
+        panel = GearPanel(gear)
+        Gui.Control.showDialog(panel)
+        panel.fields["Module"].setValue(1.2)
+        panel.fields["RootFillet"].setValue(.18)
+        assert panel.accept() is True
+        assert pad.Shape.Volume > before
+        panel = GearPanel(gear)
+        Gui.Control.showDialog(panel)
+        assert panel.accept() is True  # Accepting unchanged inputs is valid too.
+        doc.undo()
+        doc.recompute()
+        assert abs(pad.Shape.Volume - before) < 1e-6
+        doc.redo()
+        doc.recompute()
+        assert pad.Shape.Volume > before
+        gear.GearParameters.setExpression("Backlash", "Module/20")
+        expression_panel = GearPanel(gear)
+        assert not expression_panel.fields["Backlash"].isEnabled()
+        doc.recompute()
+        report["checks"].append("Edit applies to existing Pad; undo/redo work; expression-bound input is protected")
+        Gui.Selection.clearSelection()
+        Gui.activeDocument().activeView().viewAxonometric()
+        Gui.activeDocument().activeView().fitAll()
+        doc.saveAs(str(output / "SketchedGearsDemo.FCStd"))
+        QtWidgets.QApplication.processEvents()
+        Gui.activeDocument().activeView().saveImage(str(output / "gear-demo.png"), 1200, 900, "White")
+        Gui.getMainWindow().grab().save(str(output / "workbench.png"))
+        report["success"] = True
+    except Exception:
+        report["error"] = traceback.format_exc()
+    (output / "gui-verification.json").write_text(json.dumps(report, indent=2) + "\n")
+    print(json.dumps(report, indent=2), flush=True)
+    for name in list(App.listDocuments()):
+        App.closeDocument(name)
+    Gui.getMainWindow().close()
+
+
+QtCore.QTimer.singleShot(1500, verify)
