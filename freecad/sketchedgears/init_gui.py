@@ -8,13 +8,15 @@ ICON = str(Path(__file__).resolve().parents[2] / "Resources" / "Icons" / "Sketch
 
 class SketchedGearsWorkbench(Gui.Workbench):
     MenuText = "SketchedGears"
-    ToolTip = "Parametric involute gears in native FreeCAD sketches"
+    ToolTip = "Parametric gears, racks, timing belts and pulleys in native FreeCAD sketches"
     Icon = ICON
 
     def Initialize(self):
         from .commands import register
         register()
-        commands = ["SketchedGears_Create", "SketchedGears_Edit"]
+        commands = ["SketchedGears_Cogwheel", "SketchedGears_InternalGear", "SketchedGears_Rack",
+                    "SketchedGears_TimingBelt", "SketchedGears_TimingPulley",
+                    "SketchedGears_LengthConstraint", "SketchedGears_Edit"]
         self.appendToolbar("SketchedGears", commands)
         self.appendMenu("SketchedGears", commands)
 

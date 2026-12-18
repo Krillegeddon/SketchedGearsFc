@@ -15,7 +15,9 @@ def verify():
     report = {"checks": []}
     try:
         Gui.activateWorkbench("SketchedGearsWorkbench")
-        from freecad.sketchedgears.commands import GearPanel, selected_gear
+        from freecad.sketchedgears.commands import ObjectPanel, selected_object
+        GearPanel = lambda sketch=None: ObjectPanel("gear", sketch)
+        selected_gear = selected_object
         import freecad.sketchedgears.commands as commands_module
         assert Path(commands_module.__file__).resolve().is_relative_to(root)
         doc = App.openDocument(str(output / "point-placement.FCStd"))
@@ -56,8 +58,8 @@ def verify():
         assert body is doc.PlateBody
         assert [obj for obj in doc.Objects if obj.TypeId == "PartDesign::Body"] == bodies_before
         assert body.Placement.toMatrix() == placement_before
-        assert gear.CenterSketch is source
-        assert gear.MasterGeometryCount == 16 and gear.PatternOccurrences == 16
+        assert gear.ToothSketch.CenterSketch is source
+        assert gear.Parameters.Teeth == 24 and gear.SketchedGearsKind == "gear"
         pad = body.newObject("PartDesign::Pad", "PickedGearPad")
         pad.Profile = gear
         pad.Length = 7

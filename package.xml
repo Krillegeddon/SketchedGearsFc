@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <package format="1">
   <name>SketchedGears</name>
-  <description>Parametric involute gears in native FreeCAD sketches.</description>
-  <version>0.4.0</version>
-  <date>2026-12-09</date>
+  <description>Parametric gears, racks, timing belts and pulleys in native FreeCAD sketches.</description>
+  <version>0.5.0</version>
+  <date>2026-12-17</date>
   <maintainer>Krillegeddon</maintainer>
   <url type="repository">https://github.com/Krillegeddon/SketchedGearsFc</url>
   <url type="readme">https://github.com/Krillegeddon/SketchedGearsFc/blob/main/README.md</url>

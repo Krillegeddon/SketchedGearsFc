@@ -36,13 +36,14 @@ def main():
     assert not hasattr(sketch, "Proxy")
     doc.recompute()
     assert all("Invalid" not in obj.State for obj in doc.Objects)
-    assert sketch.FullyConstrained and sketch.Shape.isClosed()
+    assert sketch.FullyConstrained and all(w.isClosed() for w in sketch.Shape.Wires)
     before = pad.Shape.Volume
-    sketch.GearParameters.Module = 1.3
-    sketch.GearParameters.RootFillet = .195
+    sketch.Parameters.Module = sketch.Parameters.Module.Value*1.1
+    sketch.Parameters.RootFillet = sketch.Parameters.RootFillet.Value*1.1
     start = time.monotonic()
     doc.recompute()
-    assert "Invalid" not in sketch.State
+    assert "Invalid" not in sketch.State and sketch.DoF == 0
+    assert all(w.isClosed() for w in sketch.Shape.Wires) and len(sketch.Shape.Wires) == 1
     assert pad.Shape.isValid() and len(pad.Shape.Solids) == 1
     assert pad.Shape.Volume > before
     assert not any("sketchedgears" in key.lower() for key in sys.modules)

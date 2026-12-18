@@ -15,29 +15,32 @@ output.mkdir(exist_ok=True)
 def verify():
     report = {"checks": []}
     try:
+        import Part
+        import Sketcher
         assert "SketchedGearsWorkbench" in Gui.listWorkbenches()
         Gui.activateWorkbench("SketchedGearsWorkbench")
-        from freecad.sketchedgears.commands import GearPanel, selected_gear
+        from freecad.sketchedgears.commands import COMMANDS, ObjectPanel, LengthPanel, selected_object
+        from freecad.sketchedgears import backend
         import freecad.sketchedgears.commands as commands_module
         assert Path(commands_module.__file__).resolve().is_relative_to(root)
         report["checks"].append("automatic namespace discovery and workbench activation")
         doc = App.newDocument("SketchedGearsDemo")
-        Gui.runCommand("SketchedGears_Create")
-        assert Gui.Control.activeDialog()
-        Gui.Control.closeDialog()
+        for command in list(COMMANDS) + ["SketchedGears_LengthConstraint"]:
+            Gui.runCommand(command)
+            assert Gui.Control.activeDialog(), command
+            Gui.Control.closeDialog()
         assert not doc.Objects
-        report["checks"].append("toolbar command opens task panel; cancel leaves no objects")
-        panel = GearPanel()
+        report["checks"].append("every create command opens its task panel; cancel leaves no objects")
+
+        panel = ObjectPanel("gear")
         Gui.Control.showDialog(panel)
         panel.fields["RootFillet"].setValue(100)
         assert panel.accept() is False and not doc.Objects
         panel.fields["RootFillet"].setValue(.15)
+        panel.fields["Teeth"].setValue(16)
         assert panel.accept() is True
-        gear = selected_gear()
-        assert gear is not None
-        assert gear.PatternOccurrences == 16
-        assert gear.GeometryCount == 16 * gear.MasterGeometryCount
-        assert len(gear.ExpressionEngine) == 2 * (gear.MasterGeometryCount+1)
+        gear = selected_object()
+        assert gear is not None and backend.read_values(gear)["Teeth"] == 16
         body = gear.getParentGeoFeatureGroup()
         doc.openTransaction("Pad demo")
         pad = body.newObject("PartDesign::Pad", "Pad")
@@ -48,38 +51,86 @@ def verify():
         pad.ViewObject.ShapeColor = (.32, .66, .76)
         doc.commitTransaction()
         report["checks"].append("task panel validates inputs and creates a Pad-ready native sketch")
+
+        Gui.Selection.clearSelection()
+        Gui.Selection.addSelection(gear.ToothSketch)
+        assert selected_object() is gear
         Gui.Selection.clearSelection()
         Gui.Selection.addSelection(gear)
         Gui.runCommand("SketchedGears_Edit")
         assert Gui.Control.activeDialog()
         Gui.Control.closeDialog()
-        report["checks"].append("Edit command recognizes a selected gear sketch")
+        report["checks"].append("Edit command recognizes the profile and its tooth sketch")
+
         before = pad.Shape.Volume
-        panel = GearPanel(gear)
+        panel = ObjectPanel("gear", gear)
         Gui.Control.showDialog(panel)
         panel.fields["Module"].setValue(1.2)
         panel.fields["RootFillet"].setValue(.18)
+        panel.fields["Teeth"].setValue(20)
         assert panel.accept() is True
-        assert pad.Shape.Volume > before
-        panel = GearPanel(gear)
+        assert pad.Shape.Volume > before and backend.read_values(gear)["Teeth"] == 20
+        panel = ObjectPanel("gear", gear)
         Gui.Control.showDialog(panel)
         assert panel.accept() is True  # Accepting unchanged inputs is valid too.
         doc.undo()
         doc.recompute()
-        assert abs(pad.Shape.Volume - before) < 1e-6
+        assert abs(pad.Shape.Volume - before) < 1e-6 and backend.read_values(gear)["Teeth"] == 16
         doc.redo()
         doc.recompute()
-        assert pad.Shape.Volume > before
-        gear.GearParameters.setExpression("Backlash", "Module/20")
-        expression_panel = GearPanel(gear)
-        assert not expression_panel.fields["Backlash"].isEnabled()
+        assert pad.Shape.Volume > before and backend.read_values(gear)["Teeth"] == 20
+        gear.Parameters.setExpression("Backlash", "Module/20")
         doc.recompute()
-        report["checks"].append("Edit applies to existing Pad; undo/redo work; expression-bound input is protected")
+        expression_panel = ObjectPanel("gear", gear)
+        assert not expression_panel.fields["Backlash"].isEnabled()
+        report["checks"].append("Edit with a tooth count change keeps the Pad; undo/redo work; "
+                                "expression-bound input is protected")
+
+        placed = {}
+        for x, kind in ((40, "internal"), (90, "pulley"), (150, "belt"), (-60, "rack")):
+            other = doc.addObject("PartDesign::Body", kind.capitalize() + "Body")
+            Gui.activeDocument().activeView().setActiveObject("pdbody", other)
+            panel = ObjectPanel(kind)
+            Gui.Control.showDialog(panel)
+            assert panel.accept() is True, panel.info.text()
+            sketch = selected_object()
+            assert sketch.getParentGeoFeatureGroup() is other
+            other.Placement.Base = App.Vector(x, 0, 0)
+            solid = other.newObject("PartDesign::Pad", kind.capitalize() + "Pad")
+            solid.Profile = sketch
+            solid.Length = 5
+            doc.recompute()
+            assert solid.Shape.isValid() and len(solid.Shape.Solids) == 1, kind
+            sketch.Visibility = False
+            placed[kind] = sketch
+        report["checks"].append("internal gear, pulley, belt and rack panels create Pad-ready sketches")
+
+        lines = doc.addObject("Sketcher::SketchObject", "CentreLine")
+        lines.addGeometry(Part.LineSegment(App.Vector(0, -80, 0), App.Vector(70, -80, 0)))
+        lines.addConstraint(Sketcher.Constraint("Coincident", 0, 1, -1, 1))
+        lines.addConstraint(Sketcher.Constraint("Horizontal", 0))
+        doc.recompute()
+        Gui.Selection.clearSelection()
+        Gui.Selection.addSelection(lines, "Edge1")
+        panel = LengthPanel()
+        Gui.Control.showDialog(panel)
+        assert panel.line == 0, panel.info.text()
+        assert panel.accept() is True, panel.info.text()
+        from freecad.sketchedgears.profiles.length_geometry import centre_distance
+        expected = centre_distance([5, 64, 12, 24, 0])
+        assert abs(lines.Shape.Edges[0].Length - expected) < 1e-7, (lines.Shape.Edges[0].Length, expected)
+        assert any(path.startswith("Constraints[") for path, _ in lines.ExpressionEngine)
+        report["checks"].append("Length constraint writes a driving dimension with the belt formula")
+        lines.Visibility = False
+
         Gui.Selection.clearSelection()
         Gui.activeDocument().activeView().viewAxonometric()
         Gui.activeDocument().activeView().fitAll()
         doc.saveAs(str(output / "SketchedGearsDemo.FCStd"))
-        QtWidgets.QApplication.processEvents()
+        for _ in range(5):  # let the 3D view catch up with the last bodies
+            Gui.updateGui()
+            QtWidgets.QApplication.processEvents()
+        Gui.activeDocument().activeView().fitAll()
         Gui.activeDocument().activeView().saveImage(str(output / "gear-demo.png"), 1200, 900, "White")
         Gui.getMainWindow().grab().save(str(output / "workbench.png"))
         report["success"] = True

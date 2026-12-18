@@ -1,115 +1,197 @@
-"""Create ordinary native sketches; saved documents need no Python proxy."""
+"""Create and update native objects; saved documents need no Python proxy.
 
-import re
+One SketchedGears object is three ordinary FreeCAD objects:
+- an App::VarSet with the inputs and the hidden calculation graph;
+- a hidden master sketch ("... tooth") with the named half-tooth points, the
+  only sketch with expressions;
+- the profile sketch, attached to the master sketch, with every tooth as a
+  constrained mirror image of the master points (see pattern.py). Pad this one.
+"""
 
-from .model import GearSpec, INPUTS, expression
-from .pattern import add_polar_pattern
+import math
+
+from .model import VERSION, build, kind_of, native, property_type, validity_checks
+from .pattern import MASTER_LINK, build_master, build_profile, external_names
+
+KIND_PROPERTY = "SketchedGearsKind"
+WIRES = {"gear": 1, "internal": 2, "pulley": 1, "belt": 2, "rack": 1}
 
 
-def create_gear(document, spec=None, *, body=None, label="Sketched gear", center=None):
+def _hide(obj, prop, mode=2):
+    obj.setEditorMode(prop, mode)
+
+
+def _add(obj, type_, name, group, doc="", value=None, mode=None):
+    obj.addProperty(type_, name, group, doc)
+    if value is not None:
+        setattr(obj, name, value)
+    if mode is not None:
+        obj.setEditorMode(name, mode)
+
+
+def _create_parameters(document, profile, label):
+    kind = profile.kind
+    parameters = document.addObject("App::VarSet", "SketchedGearsParameters")
+    parameters.Label = label + " parameters"
+    for f in kind.fields:
+        type_ = {"": "App::PropertyInteger", "mm": "App::PropertyLength", "deg": "App::PropertyAngle"}[f.unit]
+        note = f.tooltip
+        if f.prop == "Teeth":
+            note = "Change the tooth count with Edit object: it redraws the tooth sketch."
+        _add(parameters, type_, f.prop, kind.title, note, profile.values[f.prop], 1 if f.prop == "Teeth" else None)
+    _add(parameters, "App::PropertyInteger", "CreatedTeeth", "Calculation", "", profile.teeth, 2)
+    inputs = {profile.node(key) for key in kind.inputs}
+    for parameter in profile.nodes:
+        if parameter.name in inputs:
+            continue
+        _add(parameters, property_type(parameter.unit), parameter.name, "Calculation", mode=2)
+        parameters.setExpression(parameter.name, native(profile, parameter.expression))
+    _add(parameters, "App::PropertyFloat", "SG_valid", "Calculation", mode=2)
+    parameters.setExpression("SG_valid", " * ".join(f"({check})" for check in validity_checks(profile)))
+    return parameters
+
+
+def _link(obj, target, name=MASTER_LINK):
+    _add(obj, "App::PropertyLinkGlobal", name, "SketchedGears", value=target, mode=1)
+
+
+def create(document, kind, values=None, *, body=None, label=None, center=None):
+    """Create a SketchedGears object; return its profile sketch. Validates first."""
     import FreeCAD as App
-    import Part
-    import Sketcher
-
-    spec = spec or GearSpec()
-    tooth = spec.tooth()  # Validate before touching the document.
+    profile = build(kind, values or {})
+    kind = profile.kind
+    label = label or kind.title
     if center is not None:
         center.coordinates()
         if center.sketch.Document is not document:
             raise ValueError("The centre point must belong to the same document.")
         if body is None:
-            raise ValueError("Pass the target Body when creating a point-placed gear.")
-    points = [(10*tooth.xy(p)[0], 10*tooth.xy(p)[1], expression(p[0]), expression(p[1]))
-              for p in tooth.points]
-    sketch = (body.newObject("Sketcher::SketchObject", "SketchedGear") if body
-              else document.addObject("Sketcher::SketchObject", "SketchedGear"))
-    sketch.Label = label
-    parameters = document.addObject("App::VarSet", "GearParameters")
-    parameters.Label = label + " parameters"
-    # Parameters live outside the Body. A global link explicitly permits that
-    # scope, just as native expressions may reference a document-level VarSet.
-    sketch.addProperty("App::PropertyLinkGlobal", "GearParameters", "Gear")
-    sketch.GearParameters = parameters
-    sketch.setEditorMode("GearParameters", 1)
+            raise ValueError("Pass the target Body when creating at a point.")
+    created = []
+
+    def new_sketch(name):
+        sketch = (body.newObject("Sketcher::SketchObject", name) if body
+                  else document.addObject("Sketcher::SketchObject", name))
+        created.append(sketch)
+        return sketch
+
     try:
-        for kind, name, value, description in (
-            ("App::PropertyInteger", "Teeth", spec.teeth, "Tooth count is fixed at creation; create a new gear to change it."),
-            ("App::PropertyLength", "Module", spec.module, "Metric module."),
-            ("App::PropertyLength", "RootFillet", spec.fillet, "Approximate circular root fillet."),
-            ("App::PropertyAngle", "PressureAngle", spec.pressure_angle, "Involute pressure angle."),
-            ("App::PropertyLength", "Backlash", spec.backlash, "Pitch-circle tooth thinning for this gear."),
-        ):
-            parameters.addProperty(kind, name, "Gear", description)
-            setattr(parameters, name, value)
-        parameters.setEditorMode("Teeth", 1)
-        parameters.addProperty("App::PropertyInteger", "CreatedTeeth", "Gear calculations")
-        parameters.CreatedTeeth = spec.teeth
-        parameters.setEditorMode("CreatedTeeth", 2)
-        sketch.addProperty("App::PropertyString", "SketchedGearsVersion", "Gear")
-        sketch.SketchedGearsVersion = "0.4.0"
-        sketch.setEditorMode("SketchedGearsVersion", 1)
-        # A compact native dependency graph drives every coordinate. Hidden
-        # calculation properties are stored in FCStd, including their expressions.
-        for parameter in tooth.parameters:
-            if parameter.name in INPUTS:
-                continue
-            kind = {"cm": "App::PropertyLength", "mm": "App::PropertyLength",
-                    "rad": "App::PropertyAngle", "deg": "App::PropertyAngle"}.get(
-                        parameter.unit, "App::PropertyFloat")
-            parameters.addProperty(kind, parameter.name, "Gear calculations")
-            parameters.setExpression(parameter.name, expression(parameter.expression))
-            parameters.setEditorMode(parameter.name, 2)
-        parameters.addProperty("App::PropertyFloat", "SG_valid", "Gear calculations")
-        checks = ["Module > 0 mm", "RootFillet > 0 mm", "RootFillet < SG_fillet_limit",
-                  "PressureAngle > 0 deg", "PressureAngle < 45 deg", "Backlash >= 0 mm",
-                  "SG_tip_a > 0 rad", "SG_base_a > 0 rad", "SG_base_a < pi/Teeth*(1 rad)",
-                  "Teeth == CreatedTeeth"]
-        parameters.setExpression("SG_valid", " * ".join(f"({check})" for check in checks))
-        parameters.setEditorMode("SG_valid", 2)
-        document.recompute()
-        vectors = [App.Vector(p[0], p[1], 0) for p in points]
-        master_count = len(vectors) - 1
-        sketch.addGeometry([Part.LineSegment(vectors[i], vectors[i+1])
-                            for i in range(master_count)], False)
-        constraints, expressions = [], []
-        for i, point in enumerate(points):
-            first = len(constraints)
-            geo, position = (i, 1) if i < master_count else (master_count-1, 2)
-            constraints.extend([
-                Sketcher.Constraint("DistanceX", geo, position, point[0]),
-                Sketcher.Constraint("DistanceY", geo, position, point[1]),
-            ])
-            expressions.extend([(first, point[2]), (first+1, point[3])])
-            if i < master_count-1:
-                constraints.append(Sketcher.Constraint("Coincident", i, 2, i+1, 1))
-        sketch.addConstraint(constraints)
-        for index, value in expressions:
-            coordinate = re.sub(r"\bSG_[A-Za-z0-9_]+\b",
-                                lambda m: "GearParameters." + m[0], value)
-            sketch.setExpression(f"Constraints[{index}]",
-                                 f"({coordinate}) / GearParameters.SG_valid")
-        document.recompute()
-        add_polar_pattern(sketch, list(range(master_count)), spec.teeth)
-        document.recompute()
-        if ("Invalid" in sketch.State or "Invalid" in parameters.State or sketch.solve() != 0
-                or not sketch.Shape.isValid() or not sketch.Shape.isClosed()):
-            raise RuntimeError("FreeCAD could not solve a valid closed gear sketch.")
+        parameters = _create_parameters(document, profile, label)
+        created.append(parameters)
+        master = new_sketch("SketchedGearsTooth")
+        master.Label = label + " tooth"
+        _link(master, parameters)
+        index = build_master(master, profile)
         if center is not None:
             from .placement import attach_to_reference
-            attach_to_reference(sketch, center)
-            document.recompute()
-            if "Invalid" in sketch.State or "Invalid" in body.State:
-                raise RuntimeError("FreeCAD could not place the gear on its reference point.")
+            attach_to_reference(master, center)
+            created.extend(o for o in (getattr(master, "CenterFrame", None),) if o not in (None, center.sketch))
+        document.recompute()
+        if "Invalid" in master.State or master.DoF != 0:
+            raise RuntimeError("FreeCAD could not solve the master tooth sketch.")
+        sketch = new_sketch("SketchedGear")
+        sketch.Label = label
+        sketch.AttachmentSupport = [(master, "")]
+        sketch.MapMode = "ObjectXY"
+        _link(sketch, parameters)
+        _link(sketch, master, "ToothSketch")
+        _add(sketch, "App::PropertyString", KIND_PROPERTY, "SketchedGears", value=kind.key, mode=1)
+        _add(sketch, "App::PropertyString", "SketchedGearsVersion", "SketchedGears", value=VERSION, mode=1)
+        _add(sketch, "App::PropertyStringList", "ToothPoints", "SketchedGears", mode=2)
+        _draw(sketch, profile, master, index)
+        document.recompute()
+        check(sketch)
         if App.GuiUp:
+            master.Visibility = False
             sketch.ViewObject.LineColor = (0.18, 0.64, 0.79)
         return sketch
     except Exception:
-        document.removeObject(sketch.Name)
-        document.removeObject(parameters.Name)
+        for obj in reversed(created):
+            if document.getObject(obj.Name) is not None:
+                document.removeObject(obj.Name)
         raise
 
 
-def read_spec(sketch):
-    p = sketch.GearParameters
-    return GearSpec(p.Teeth, p.Module.Value, p.RootFillet.Value,
-                    p.PressureAngle.Value, p.Backlash.Value)
+def _draw(sketch, profile, master=None, index=None):
+    """(Re)draw the whole profile from exact positions for `profile`.
+    The first call also links the master points as external geometry."""
+    if index is not None:
+        names = external_names(master, index)
+        keys = list(names)
+        for key in keys:
+            sketch.addExternal(master.Name, names[key])
+        sketch.ToothPoints = keys
+    keys = list(sketch.ToothPoints)
+    externals = {key: -3-i for i, key in enumerate(keys)}
+    build_profile(sketch, profile, externals)
+
+
+def check(sketch):
+    """Raise if the profile is not a solved, closed contour."""
+    if ("Invalid" in sketch.State or sketch.DoF != 0
+            or sketch.RedundantConstraints or sketch.ConflictingConstraints):
+        raise RuntimeError("FreeCAD could not solve the profile sketch.")
+    shape = sketch.Shape
+    wires = WIRES[getattr(sketch, KIND_PROPERTY)]
+    if (shape.isNull() or not shape.isValid() or len(shape.Wires) != wires
+            or not all(w.isClosed() for w in shape.Wires)):
+        raise RuntimeError("The profile sketch is not a closed contour.")
+
+
+def find(obj):
+    """The profile sketch of a SketchedGears object, from any of its three objects."""
+    if obj is None:
+        return None
+    if KIND_PROPERTY in obj.PropertiesList:
+        return obj
+    for user in obj.InList:
+        if KIND_PROPERTY in user.PropertiesList and obj in (getattr(user, MASTER_LINK, None),
+                                                           getattr(user, "ToothSketch", None)):
+            return user
+    return None
+
+
+def read_values(sketch):
+    parameters = getattr(sketch, MASTER_LINK)
+    kind = kind_of(getattr(sketch, KIND_PROPERTY))
+    values = {}
+    for f in kind.fields:
+        value = getattr(parameters, f.prop)
+        values[f.prop] = int(value) if f.unit == "" else float(value.Value)
+    return values
+
+
+def bound_inputs(sketch):
+    """Inputs controlled by an expression; the panel leaves them alone."""
+    parameters = getattr(sketch, MASTER_LINK)
+    return {path for path, _ in parameters.ExpressionEngine if "." not in path}
+
+
+def update(sketch, values):
+    """Apply new inputs. Redraws the profile from exact positions, so large changes
+    and tooth count changes solve reliably. The sketch object and Pad stay."""
+    parameters = getattr(sketch, MASTER_LINK)
+    kind = kind_of(getattr(sketch, KIND_PROPERTY))
+    current = read_values(sketch)
+    bound = bound_inputs(sketch)
+    wanted = {k: (current[k] if k in bound else v) for k, v in {**current, **values}.items()}
+    profile = build(kind, wanted)
+    for f in kind.fields:
+        if f.prop in bound:
+            continue
+        old = current[f.prop]
+        new = profile.values[f.prop]
+        if f.unit == "" or not math.isclose(old, new, rel_tol=1e-12, abs_tol=1e-12):
+            if f.prop == "Teeth":
+                parameters.setEditorMode("Teeth", 0)
+                parameters.Teeth = new
+                parameters.setEditorMode("Teeth", 1)
+            else:
+                setattr(parameters, f.prop, new)
+    parameters.CreatedTeeth = profile.teeth
+    sketch.deleteAllGeometry()
+    _draw(sketch, profile)
+    sketch.Document.recompute()
+    check(sketch)
+    return sketch
+

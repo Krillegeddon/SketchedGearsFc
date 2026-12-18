@@ -4,47 +4,93 @@
 
 The workbench is a Python addon using the modern namespace layout. Only workbench registration runs on GUI startup. Command registration and Qt imports are deferred until the workbench is first activated. `freecad/` intentionally has no `__init__.py`: it is a namespace shared with other addons.
 
-`model.py` adapts the independent mathematics to FreeCAD. Public lengths are millimetres and angles are degrees; the original geometry graph uses centimetres and radians internally. Explicit units in the native expression graph handle the conversion.
+`model.py` adapts the Fusion add-in's mathematics to FreeCAD. Public lengths are millimetres and angles are degrees; the original geometry graph uses centimetres and radians internally. Explicit units in the native expression graph handle the conversion. `model.KINDS` describes the five object types (cogwheel, internal gear, rack, timing pulley, timing belt): their fields, limits, how panel inputs map to the reference functions, and which named points make up half a tooth.
 
-`backend.py` creates two native objects:
+## The half-tooth concept (0.5.0)
 
-- An `App::VarSet` contains the input dimensions and hidden calculation properties, each with a FreeCAD expression.
-- A `Sketcher::SketchObject` contains one open master tooth. Its vertices have driving X/Y dimensions, with internal coincidence constraints connecting the lines.
-- `pattern.py` creates the remaining teeth by rotating the master's geometry about the sketch origin. Each copied line has a native Equal constraint and an oriented Angle constraint against the corresponding master line. Coincidence constraints connect the copied chain to the preceding tooth. Copied teeth have **no coordinate expressions**.
+The concept is the same as in the Fusion add-in. **Half a tooth** pointing north (+Y) is described by as few named points as possible, each dimensioned to the centre. The other half is the mirror image about the vertical centre line, and the remaining teeth are a circular pattern. The construction avoids constraints with two nearby solutions.
 
-The master's two sector endpoints are both dimensioned. Pattern copies are anchored at the preceding tooth's endpoint. The final endpoint meets the master's first endpoint by rotational closure; adding a further driving coincidence there would overconstrain the fully determined pattern. Native integration verifies a single closed wire and compares every vertex after parameter edits.
+Named points:
 
-FreeCAD 26.3's GUI Polar Transform produces copied geometry and constraints, rather than a persistent parametric array object. Its Equal option alone does not retain the necessary orientation and placement. The addon therefore constructs the native constrained polar pattern explicitly. Saved documents still use only FreeCAD's built-in geometry, constraints and expressions.
+- **Gear and internal gear:** `X` and `R` (root arc), `L` and `S` (radial line), `HS` and `HQ` (inner B-spline poles), `Q` (tip).
+- **Pulley and belt:** `G` and `B` (floor arc) and `A` (tip).
+- **Rack:** one period of corner and pitch points, plus the back.
 
-The sketch links to its VarSet. Calculations never depend on the sketch, avoiding circular document dependencies. The VarSet has a native validity expression that rejects invalid dimensional combinations and changes to the fixed tooth count. A failed validity check causes the coordinate expressions to fail recomputation, rather than silently accepting invalid dimensions.
+`backend.py` creates three native objects per profile:
 
-No document object has a Python proxy. FreeCAD alone can evaluate the saved model. Editing through the panel validates the mathematical model before starting a transaction. Creating or updating a gear is one undoable operation. Cancel before acceptance does not change the document.
+- **`SketchedGearsParameters`**: an `App::VarSet` holding the inputs, hidden calculation properties (each a FreeCAD expression) and `SG_valid`. `Teeth` is read-only; `CreatedTeeth` records the drawn tooth count.
+- **`SketchedGearsTooth`**: a hidden master sketch.
+  - Each left-half point has driving DistanceX/DistanceY expressions (`-x`, `y`), divided by `SG_valid`, so invalid inputs fail recomputation instead of being accepted silently.
+  - The right half is Symmetric about the V axis.
+  - A circle through the first point gives the pattern lines their length, and an `OUT` point gives the outer radius of ring kinds.
+  - This is the only object with coordinate expressions.
+- **`SketchedGear`**: the profile sketch.
+  - It is attached to the master (`AttachmentSupport`, `MapMode` `ObjectXY`) and has **no expressions**. Its external geometry consists of the master's vertices and circle.
+  - Tooth *j* is the mirror image of the master points about a construction line at `90° + j·180°/z`; *j* = 0 uses the V axis. Each mirror line has its start coincident with the origin, a constant Angle and its end on the external circle.
+  - Arc centres at the origin lie on the most transverse axis, and both arc ends are Symmetric.
+  - Points that map onto themselves use Coincident instead of Symmetric, because Symmetric about a line through the point itself is degenerate.
 
-Every gear has its own sketch. Both origin and point modes append that sketch to the active Body, creating a Body only if none is active. The command does not move the Body or choose whether a future Pad should form a separate part: that follows the user's chosen Body and normal Part Design rules.
+Gear tooth chain:
 
-## Point and plane placement (0.4.0)
+1. The root arc runs from `X` to `R`.
+2. The fillet starts coincident with `R` and ends **tangent** at the start of the radial line `L`–`S`.
+3. The flank is a cubic B-spline whose poles `HS` and `HQ` are pinned. It starts at the line's end and ends at the tip arc.
+4. FreeCAD requires B-spline control-point circles (internal alignment, Weight and Equal), which make splines about four times as expensive as lines.
+
+Fillet variants that pinned both fillet ends, or put the fillet end on a circle, flipped or did not converge. The tangent-endpoint variant is robust.
+
+The pulley and belt tooth consists of floor arcs `G`–`B`, lines `B`→`A`, and a tip arc joining the lines.
+
+The rack has no rotation:
+
+- The first tooth's lines are coincident with the master's external points.
+- Each copy is a chain joined by Coincident, with Equal and `Angle(master line, copy, 0)` against the corresponding master line.
+- The back uses Vertical and Horizontal constraints.
+
+`ToothPoints` (hidden) stores the external-geometry keys so that redraws can locate the master's vertices.
+
+## Editing and solver behaviour
+
+The Edit panel (`backend.update`) handles every change, including the tooth count:
+
+1. It writes the VarSet and respects inputs bound to expressions.
+2. It temporarily lifts the read-only flag on `Teeth` and updates `CreatedTeeth`.
+3. It calls `deleteAllGeometry` on the profile and redraws it from exact positions.
+4. It recomputes and checks state, degrees of freedom, redundancies, conflicts, wire count and closure.
+
+Redrawing from exact positions means the solver always starts at the solution.
+
+A native Data-tab edit re-solves from the previous shape:
+
+- It works for moderate changes; ±25 % at 40 teeth was tested.
+- A ×1.5 jump at 40 teeth does not converge.
+- Changing the tooth count in the Data tab is refused, because `SG_valid` requires `Teeth == CreatedTeeth`.
+
+FreeCAD 26.3's solver rebuilds a dense Jacobian over the whole sketch (`setUpSketch`/diagnose) whenever a constraint changes, and every expression-driven constraint triggers that. The cost grows roughly cubically with sketch size, whatever the constraint topology: star and chain arrangements measured the same. Keeping the expressions in the small master sketch, with an expression-free profile, is what makes the pattern practical. The tooth limits (gear 8–48, pulley and belt 8–100, rack 1–128) are performance limits.
+
+FreeCAD 26.3's GUI Polar Transform produces copied geometry and constraints, not a persistent parametric array object, so the addon builds the constrained pattern explicitly. Saved documents use only FreeCAD's built-in geometry, constraints and expressions.
+
+No document object has a Python proxy. FreeCAD alone can evaluate the saved model. Editing through the panel validates the mathematical model before starting a transaction. Creating or updating an object is one undoable operation, and Cancel changes nothing.
+
+## Point and plane placement
 
 `placement.py` resolves a finished sketch's selected vertex to an explicit point or line endpoint, or resolves a circle edge to its centre. It matches actual selected topology against sketch-local coordinates. Sketcher's edit-mode vertex indices can differ from finished-sketch topological vertex indices, so blindly using `getGeoVertexIndex()` outside edit mode would choose the wrong point in mixed point/circle sketches.
 
-`CenterSketch` references the source sketch. `CenterOffset` is a native Placement whose X/Y expressions read the selected geometry's local coordinates. `CenterReference` records the selected subelement for display. The gear sketch's Placement is `CenterFrame.Placement * CenterOffset`.
+The placement properties live on the master sketch `SketchedGearsTooth`; the profile sketch follows it by attachment. `CenterSketch` references the source sketch. `CenterOffset` is a native Placement whose X/Y expressions read the selected geometry's local coordinates. `CenterReference` records the selected subelement for display. The master sketch's Placement is `CenterFrame.Placement * CenterOffset`.
 
 For a reference in the same Body, `CenterFrame` is simply the earlier reference sketch. Both sketches share the Body's local coordinate system, and no new reference helper is needed. There are no expressions referencing the owning Body, avoiding child → Body → Tip dependency cycles. A new Pad can fuse the gear profile with an existing shaft.
 
-For a reference outside the target Body, a native `PartDesign::ShapeBinder` with `TraceSupport=True` provides `CenterFrame` in the target Body's coordinate system. It tracks translations and rotations of both source and target Bodies and their parent Parts. The helper is hidden and inserted before the new gear sketch in the feature history. This is native C++ FreeCAD behavior, requiring no addon callbacks or Python proxies. Direct inverse-placement expressions against the owning Body would create a dependency cycle; hidden inverse references were also insufficient to track independent moves of a target parent Part, so they are not used.
+For a reference outside the target Body, a native `PartDesign::ShapeBinder` with `TraceSupport=True` provides `CenterFrame` in the target Body's coordinate system. It tracks translations and rotations of both source and target Bodies and their parent Parts. The helper is hidden and inserted before the new sketches in the feature history. This is native C++ FreeCAD behavior, requiring no addon callbacks or Python proxies. Direct inverse-placement expressions against the owning Body would create a dependency cycle; hidden inverse references were also insufficient to track independent moves of a target parent Part, so they are not used.
 
-The Body's own Placement is never changed by gear creation. In 0.3.0 the command instead created a new Body and drove its Placement; existing documents keep that older construction. Version 0.4.0 changes creation behavior without migrating saved models.
+The Body's own Placement is never changed by gear creation.
 
 The task panel supports both preselection and selection while open. Its selection observer is removed on acceptance/cancel. Invalid selections block acceptance, while the explicit Origin button chooses the original workflow. Cancel creates no objects. The command requires a finished sketch. Deleting/reordering referenced geometry or reorganizing the source container hierarchy can require recreating the reference; this version does not implement reference repair.
 
 ## Mathematical provenance
 
-`freecad/sketchedgears/geometry.py` comes from the user's Fusion SketchedGears repository, commit `e6cb725351dd7f433d86b29300cc26494b9b03d5`, file `SketchedGears/geometry.py`:
+`freecad/sketchedgears/profiles/` contains unchanged copies of `geometry.py`, `internal_geometry.py`, `rack_geometry.py`, `belt_geometry.py`, `pulley_geometry.py`, `belt_arc_geometry.py` and `length_geometry.py` from the user's Fusion SketchedGears repository, commit `1899e7d`. `profiles/shape.py` is FreeCAD-specific: it derives the half-tooth points (B-spline handles, belt tooth points) and exact reference areas used by the tests.
 
-<https://github.com/Krillegeddon/SketchedGears/tree/e6cb725351dd7f433d86b29300cc26494b9b03d5/SketchedGears>
-
-The deliberate adaptation changes sampling constants from flank/fillet/tip `12/6/4` to `4/2/2`. The underlying equations and validation remain the same. High-resolution coordinate-driven sketches were too expensive in initial FreeCAD trials. Keep this difference explicit when comparing the ports.
-
-The project has not chosen a redistribution license yet. No third-party gear-workbench code has been copied.
+The project has not chosen a redistribution licence yet. No third-party gear-workbench code has been copied.
 
 ## Official documentation consulted
 
@@ -62,4 +108,6 @@ Research date: 2026-12-09.
 
 ## Next steps
 
-Higher-quality curved profiles should be investigated before expanding the command set. Tooth-count edits and changing placement references need explicit policies for topology and downstream references. Inserting geometry into an existing sketch is a separate possible extension; point placement already uses one gear sketch per gear.
+- Raise the tooth limits if a future FreeCAD solver stops rebuilding the whole sketch on each expression change.
+- Allow the Edit panel to change the placement reference.
+- Consider inserting geometry into an existing sketch.

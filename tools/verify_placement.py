@@ -44,9 +44,10 @@ def main():
         report["checks"].append("saved point and plane references recompute without addon imports")
     else:
         sys.path.insert(0, str(ROOT))
-        from freecad.sketchedgears.backend import create_gear
+        from freecad.sketchedgears.backend import create
+        create_gear = lambda document, **options: create(document, "gear", **options)
         from freecad.sketchedgears.placement import reference_from_selection
-        assert Path(sys.modules[create_gear.__module__].__file__).resolve().is_relative_to(ROOT)
+        assert Path(sys.modules[create.__module__].__file__).resolve().is_relative_to(ROOT)
         doc = App.newDocument("PlacementVerification")
         assembly = doc.addObject("App::Part", "Assembly")
         assembly.Placement = App.Placement(App.Vector(20, 30, 40), App.Rotation(App.Vector(1, 1, 0), 17))

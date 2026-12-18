@@ -39,7 +39,8 @@ def main():
         source.Placement.Base = App.Vector(0,0,12)
         doc.recompute()
     else:
-        from freecad.sketchedgears.backend import create_gear
+        from freecad.sketchedgears.backend import create
+        create_gear = lambda document, **options: create(document, "gear", **options)
         from freecad.sketchedgears.placement import reference_from_selection
         doc = App.newDocument("ShaftGear")
         assembly = doc.addObject("App::Part","Assembly")
